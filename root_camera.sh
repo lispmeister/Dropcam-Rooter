@@ -119,9 +119,16 @@ if [ $PING_SUCCESS -eq 0 ]; then
 fi
 
 # 3. Pull the stock configuration partition automatically from the camera
+if ss -ltn | grep -q ':1234 '; then
+    echo "[!] Error: port 1234 is already in use. Stop the leftover listener and run again."
+    exit 1
+fi
 echo "[+] Starting local receiver port on host..."
-# Start listener on host in background
-nc -l -p 1234 > "$PARENT_DIR/adc_stock.bin" &
+# OpenBSD nc stays in listen mode after the camera closes its side, so a plain
+# `wait` never returns and the patch below never runs. Detach stdin, then stop
+# the listener once a full 3 MiB partition image is on disk.
+: > "$PARENT_DIR/adc_stock.bin"
+nc -d -l -p 1234 > "$PARENT_DIR/adc_stock.bin" </dev/null &
 NC_PID=$!
 
 echo "[+] Initializing NAND driver and dumping stock configuration partition from camera..."
@@ -134,8 +141,25 @@ echo "[+] Initializing NAND driver and dumping stock configuration partition fro
   echo "exit"
 ) | telnet 10.9.9.1 || true
 
-# Wait for the transfer process to complete
-wait $NC_PID
+DUMP_SIZE=0
+for ((i=1; i<=40; i++)); do
+  if [ -f "$PARENT_DIR/adc_stock.bin" ]; then
+    DUMP_SIZE=$(wc -c < "$PARENT_DIR/adc_stock.bin")
+    if [ "$DUMP_SIZE" -ge 3145728 ]; then
+      break
+    fi
+  fi
+  sleep 1
+done
+if kill -0 "$NC_PID" 2>/dev/null; then
+  kill "$NC_PID" 2>/dev/null || true
+fi
+wait "$NC_PID" 2>/dev/null || true
+DUMP_SIZE=$(wc -c < "$PARENT_DIR/adc_stock.bin")
+if [ "$DUMP_SIZE" -lt 3145728 ]; then
+  echo "[!] Error: configuration dump is short (${DUMP_SIZE} bytes)."
+  exit 1
+fi
 echo "  [✓] Configuration partition successfully dumped to host."
 
 # 4. Extract configuration partition template
@@ -202,8 +226,9 @@ echo "  [✓] Image compiled successfully at: $OUTPUT_DIR/adc_new.bin"
 
 # 9. Transfer the modified configuration back to the camera
 echo "[+] Starting local sender port on host..."
-# Start sender listener on host in background
-nc -l -p 1234 < "$OUTPUT_DIR/adc_new.bin" &
+# -N closes the socket after the image is sent, so the camera's nc sees EOF
+# and exits. Without it both sides wait for the other to hang up.
+nc -N -l -p 1234 < "$OUTPUT_DIR/adc_new.bin" &
 NC_PID=$!
 
 echo "[+] Transferring configuration image to camera..."
@@ -214,8 +239,7 @@ echo "[+] Transferring configuration image to camera..."
   echo "exit"
 ) | telnet 10.9.9.1 || true
 
-# Wait for the transfer to complete
-wait $NC_PID
+wait "$NC_PID" 2>/dev/null || true
 echo "  [✓] Image successfully transferred to camera (/tmp/adc_new.bin)."
 
 # 10. Erase and write flash on the Dropcam

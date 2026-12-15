@@ -18,15 +18,23 @@ If you're looking for software to use your dropcam after its been rooted, check 
 ## Requirements
 
 ### Host System
-*   A Linux host system (Debian, Ubuntu, Pop!_OS, or Fedora are supported out of the box).
+*   A Linux host system such as Debian, Ubuntu, Pop!_OS, or Fedora.
 *   A functional compiler and standard build tools (`gcc`, `make`, `git`).
-*   Network management tools (`iproute2`, `netcat`, `ping`).
+*   `ip`, `ss`, `ping`, and OpenBSD netcat (`netcat-openbsd` on Debian and Ubuntu). The transfer script uses the `nc -d` and `-N` options.
 *   Python 3 and `pip` (to install the `jefferson` JFFS2 filesystem extractor).
 
 ### Target Hardware
-*   An Ambarella A5s-based Dropcam (e.g., Dropcam 2013).
+*   An Ambarella A5s-based Dropcam, including the legacy Dropcam Pro hardware revision 3.
 *   A Micro-USB cable connected directly to the host PC.
 *   Physical access to the camera's bootloader button.
+
+## Dropcam Pro v3
+
+The stock configuration partition is 3 MiB. The host stops the receiver once that many bytes arrive and rejects a short dump. When sending the rebuilt image, it closes the sending side of the connection so the camera can detect the end of the transfer.
+
+On a normal boot, the stock firmware can claim the USB port for the “Nest Cam Setup” disk. When the Ethernet gadget driver is available, the startup hook configures `usb0` at `192.168.75.2/24` and rechecks it during startup. USB driver diagnostics are in `/tmp/usb-ether.log` on the camera.
+
+The hook brings up `wlan0` before Wi-Fi association, checks for an existing supplicant, and requests reconnection if the interface goes down again. If `/root/droprcam` is installed and executable, the hook starts it at boot and restarts it five seconds after it exits. Streaming runs independently of the Wi-Fi and watchdog loop.
 
 ## Documentation Quick Links
 

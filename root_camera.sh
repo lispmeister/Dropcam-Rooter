@@ -5,13 +5,19 @@ echo "============================================="
 echo "  Dropcam A5s 'Coconut' USB Rooting Utility  "
 echo "============================================="
 
-# 1. Ask user for Wi-Fi credentials
-read -p "Enter your Wi-Fi SSID: " WIFI_SSID
-read -p "Enter your Wi-Fi Password: " WIFI_PASS
-
-# Determine workspace directories
-WORKSPACE_DIR="workspace/adc_extracted"
-OUTPUT_DIR="workspace/output"
+umask 077
+script_dir=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=flash-safety.sh
+source "$script_dir/flash-safety.sh"
+if (( $# )); then
+    if [[ $# != 2 || $1 != --inspect ]]; then
+        echo "Usage: $0 [--inspect extracted-directory]" >&2
+        exit 2
+    fi
+    check_stock_tree "$2"
+    echo "Offline configuration checks passed. Flash layout and usable capacity were not checked."
+    exit 0
+fi
 
 # Determine path context
 if [ -f "../gpboot.c" ]; then
@@ -26,12 +32,12 @@ echo "=== Step 1: Boot Camera into RAM ==="
 echo "Choose an option:"
 echo "  1) Boot camera into RAM via USB bootloader (Default)"
 echo "  2) Skip bootloader (Camera is already booted in RAM, connect directly)"
-read -p "Select option [1/2]: " BOOT_OPTION
+read -r -p "Select option [1/2]: " BOOT_OPTION
 
 if [ "$BOOT_OPTION" != "2" ]; then
     while true; do
         echo "1. Connect your Dropcam via USB in Bootloader Mode."
-        read -p "   Press Enter once connected to start booting..."
+        read -r -p "   Press Enter once connected to start booting..."
         echo "[+] Booting temporary Linux kernel into RAM..."
         
         BOOT_SUCCESS=0
@@ -48,7 +54,7 @@ if [ "$BOOT_OPTION" != "2" ]; then
 
         echo ""
         echo "[!] Error: Failed to boot camera (USB device not found or permission issue)."
-        read -p "Would you like to try again? [y/n]: " TRY_AGAIN
+        read -r -p "Would you like to try again? [y/n]: " TRY_AGAIN
         if [ "$TRY_AGAIN" != "y" ] && [ "$TRY_AGAIN" != "Y" ]; then
             echo "Exiting."
             exit 1
@@ -58,45 +64,18 @@ else
     echo "[+] Skipping bootloader, attempting to connect directly..."
 fi
 
-echo "[+] Waiting for virtual Ethernet interface to initialize on host..."
+# Require a configured, isolated USB route. Do not change host networking.
+# shellcheck source=host-usb.sh
+source "$script_dir/host-usb.sh"
 USB_IFACE=""
-MAX_RETRIES=30
-for ((i=1; i<=MAX_RETRIES; i++)); do
-    # Search for network interfaces matching usb or enp... (excluding loopback)
-    USB_IFACE=$(ip -o link show | awk -F': ' '{print $2}' | grep -E "^usb|^enp|^enx" | head -n 1) || true
-    if [ -n "$USB_IFACE" ]; then
-        echo "  [✓] Detected USB Ethernet interface: $USB_IFACE"
-        break
-    fi
-    sleep 2
+for _ in {1..30}; do
+    if USB_IFACE=$(verified_usb_route "$RAM_CAMERA" 10.9.9.2); then break; fi
+    sleep 1
 done
-
-if [ -z "$USB_IFACE" ]; then
-    echo "[!] Error: Could not detect any USB network interface after 30 seconds."
-    echo "    Please verify connections, or manually set your IP to 10.9.9.2/24."
+if [[ -z $USB_IFACE ]]; then
+    echo "No verified direct USB route with host address 10.9.9.2/24. Stopping." >&2
     exit 1
 fi
-
-# Configure host IP
-# Find and remove conflicting IP from any other interface (due to random MAC on reboot)
-CONFLICT_IFACE=$(ip -o addr show | grep "10.9.9.2" | awk '{print $2}')
-if [ -n "$CONFLICT_IFACE" ] && [ "$CONFLICT_IFACE" != "$USB_IFACE" ]; then
-    echo "[+] Removing conflicting IP 10.9.9.2 from old interface $CONFLICT_IFACE..."
-    sudo ip addr del 10.9.9.2/24 dev "$CONFLICT_IFACE" || true
-fi
-# Disable NetworkManager on this interface to prevent DHCP overrides
-if command -v nmcli &> /dev/null; then
-    echo "[+] Disabling NetworkManager control on interface $USB_IFACE..."
-    sudo nmcli device set "$USB_IFACE" managed no || true
-fi
-# Check if active interface already has this IP assigned
-if ! ip -o addr show dev "$USB_IFACE" | grep -q "10.9.9.2"; then
-    echo "[+] Configuring host IP 10.9.9.2 on interface $USB_IFACE (requires sudo)..."
-    sudo ip addr add 10.9.9.2/24 dev "$USB_IFACE"
-else
-    echo "  [✓] Host IP 10.9.9.2 is already configured on interface $USB_IFACE."
-fi
-sudo ip link set "$USB_IFACE" up || true
 
 # Wait until the camera (10.9.9.1) is pingable
 echo "[+] Waiting for camera at 10.9.9.1 to respond to ping..."
@@ -118,49 +97,28 @@ if [ $PING_SUCCESS -eq 0 ]; then
     exit 1
 fi
 
-# 3. Pull the stock configuration partition automatically from the camera
-if ss -ltn | grep -q ':1234 '; then
-    echo "[!] Error: port 1234 is already in use. Stop the leftover listener and run again."
+# 3. Verify the actual partition and require a completed transfer.
+# shellcheck source=transfer.sh
+source "$script_dir/transfer.sh"
+run_dir=$(mktemp -d "$PARENT_DIR/.adc_stock.XXXXXXXX")
+pending_dump=$run_dir/incomplete
+stock=$run_dir/adc_stock.bin
+WORKSPACE_DIR=$run_dir/adc_extracted
+OUTPUT_DIR=$run_dir/output
+trap 'stop_listener; if [[ -e $pending_dump ]]; then unlink "$pending_dump"; fi' EXIT
+trap 'exit 1' INT TERM HUP
+
+echo "[+] Checking camera partition..."
+remote_checked "$RAM_CAMERA" 15 'test -c /dev/mtd9 || echo ambarella-nand > /sys/bus/platform/drivers/ambarella-nand/bind' >/dev/null
+check_geometry
+if ! receive_dump "$pending_dump"; then
+    echo "[!] Configuration dump failed size, transfer or original checksum verification. Flash was not erased." >&2
     exit 1
 fi
-echo "[+] Starting local receiver port on host..."
-# OpenBSD nc stays in listen mode after the camera closes its side, so a plain
-# `wait` never returns and the patch below never runs. Detach stdin, then stop
-# the listener once a full 3 MiB partition image is on disk.
-: > "$PARENT_DIR/adc_stock.bin"
-nc -d -l -p 1234 > "$PARENT_DIR/adc_stock.bin" </dev/null &
-NC_PID=$!
 
-echo "[+] Initializing NAND driver and dumping stock configuration partition from camera..."
-(
-  sleep 2
-  echo "echo ambarella-nand > /sys/bus/platform/drivers/ambarella-nand/bind"
-  sleep 2
-  echo "dd if=/dev/mtd9 bs=4096 | nc 10.9.9.2 1234"
-  sleep 2
-  echo "exit"
-) | telnet 10.9.9.1 || true
-
-DUMP_SIZE=0
-for ((i=1; i<=40; i++)); do
-  if [ -f "$PARENT_DIR/adc_stock.bin" ]; then
-    DUMP_SIZE=$(wc -c < "$PARENT_DIR/adc_stock.bin")
-    if [ "$DUMP_SIZE" -ge 3145728 ]; then
-      break
-    fi
-  fi
-  sleep 1
-done
-if kill -0 "$NC_PID" 2>/dev/null; then
-  kill "$NC_PID" 2>/dev/null || true
-fi
-wait "$NC_PID" 2>/dev/null || true
-DUMP_SIZE=$(wc -c < "$PARENT_DIR/adc_stock.bin")
-if [ "$DUMP_SIZE" -lt 3145728 ]; then
-  echo "[!] Error: configuration dump is short (${DUMP_SIZE} bytes)."
-  exit 1
-fi
-echo "  [✓] Configuration partition successfully dumped to host."
+mv "$pending_dump" "$stock"
+chmod 400 "$stock"
+echo "Private original configuration saved at $stock"
 
 # 4. Extract configuration partition template
 echo "[+] Extracting stock configuration partition template..."
@@ -181,8 +139,15 @@ if [ -z "$JEFFERSON" ]; then
         JEFFERSON="$SCRIPT_DIR/venv/bin/jefferson"
     fi
 fi
-rm -rf "$WORKSPACE_DIR"
-"$JEFFERSON" -d "$WORKSPACE_DIR" "$PARENT_DIR/adc_stock.bin"
+"$JEFFERSON" -d "$WORKSPACE_DIR" "$stock"
+
+check_stock_tree "$WORKSPACE_DIR"
+echo "The raw image clears the root password and starts an unauthenticated network shell." >&2
+read -r -p "Confirm an independent backup and an isolated network by typing CONFIRM: " answer
+[[ $answer == CONFIRM ]] || exit 1
+read -r -p "Enter your Wi-Fi SSID: " WIFI_SSID
+read -r -s -p "Enter your Wi-Fi Password: " WIFI_PASS
+echo
 
 # 5. Create modified wpa_supplicant.conf
 echo "[+] Configuring Wi-Fi profile..."
@@ -221,41 +186,20 @@ chmod +x "$WORKSPACE_DIR/ie_auto.sh"
 
 # 8. Compile the JFFS2 partition image
 echo "[+] Compiling new JFFS2 image..."
+mkdir -p "$OUTPUT_DIR"
 mkfs.jffs2 -d "$WORKSPACE_DIR" -o "$OUTPUT_DIR/adc_new.bin" -e 0x20000 --pad=3145728 -l
 echo "  [✓] Image compiled successfully at: $OUTPUT_DIR/adc_new.bin"
 
-# 9. Transfer the modified configuration back to the camera
-echo "[+] Starting local sender port on host..."
-# -N closes the socket after the image is sent, so the camera's nc sees EOF
-# and exits. Without it both sides wait for the other to hang up.
-nc -N -l -p 1234 < "$OUTPUT_DIR/adc_new.bin" &
-NC_PID=$!
-
-echo "[+] Transferring configuration image to camera..."
-(
-  sleep 2
-  echo "nc 10.9.9.2 1234 > /tmp/adc_new.bin"
-  sleep 2
-  echo "exit"
-) | telnet 10.9.9.1 || true
-
-wait "$NC_PID" 2>/dev/null || true
-echo "  [✓] Image successfully transferred to camera (/tmp/adc_new.bin)."
-
-# 10. Erase and write flash on the Dropcam
-echo "[+] Executing flash update on Dropcam..."
-(
-  sleep 2
-  echo "/usr/sbin/flash_eraseall /dev/mtd9"
-  sleep 2
-  echo "/usr/sbin/nandwrite -p /dev/mtd9 /tmp/adc_new.bin"
-  sleep 2
-  echo "echo '=== Flashing Complete! Reboot the camera now. ==='"
-  sleep 2
-  echo "exit"
-) | telnet 10.9.9.1 || true
-
-echo ""
+# 9. Check both images and require positive acknowledgements before and after writing.
+if [[ $(verified_usb_route "$RAM_CAMERA" 10.9.9.2) != "$USB_IFACE" ]]; then
+    echo "USB route changed. Stopping before flash." >&2
+    exit 1
+fi
+echo "[+] Verifying the transfer and updating the configuration partition..."
+if ! install_image "$OUTPUT_DIR/adc_new.bin" "$stock"; then
+    echo "[!] Update failed. Do not disconnect power." >&2
+    exit 1
+fi
 echo "[✓] Flashing process complete!"
 echo "    Please unplug the camera and plug it back in to boot normally."
 echo "    The camera will be accessible on your local network at port 23 (Telnet)."
